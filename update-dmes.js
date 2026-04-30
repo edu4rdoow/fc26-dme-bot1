@@ -7,45 +7,61 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-const ALLOWED_CATEGORIES = ['Icons', 'Players', 'Upgrades'];
-
 function parsePrice(text) {
   if (!text) return 0;
-  const clean = text.replace(/\./g, '').replace(/,/g, '').replace(/[^\d]/g, '');
-  return parseInt(clean, 10) || 0;
+
+  const clean = text.replace(/\s/g, '').replace(/,/g, '.').toUpperCase();
+
+  const kMatch = clean.match(/(\d+(\.\d+)?)K/);
+  if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
+
+  const mMatch = clean.match(/(\d+(\.\d+)?)M/);
+  if (mMatch) return Math.round(parseFloat(mMatch[1]) * 1000000);
+
+  const numberMatch = clean.match(/\d{1,3}(\.\d{3})+/);
+  if (numberMatch) return parseInt(numberMatch[0].replace(/\./g, ''), 10);
+
+  return parseInt(clean.replace(/[^\d]/g, ''), 10) || 0;
 }
 
 function makeId(name) {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
 }
 
-function isBadName(name) {
-  if (!name) return true;
+function isValid(name) {
+  if (!name) return false;
+
   const n = name.toLowerCase().trim();
 
-  const exactBlocked = [
-    'cam', 'st', 'cb', 'cm', 'cdm', 'lb', 'rb', 'lw', 'rw', 'gk',
-    'challenges', 'expires', 'repeatable', 'refreshes', 'fut.gg', 'fut'
-  ];
+  if (
+    n.includes('intro') ||
+    n.includes('gold') ||
+    n.includes('silver') ||
+    n.includes('bronze') ||
+    n.includes('daily') ||
+    n.includes('bafana') ||
+    n.includes('fut.gg') ||
+    n.startsWith('in ') ||
+    n.length < 4
+  ) {
+    return false;
+  }
 
-  if (exactBlocked.includes(n)) return true;
-  if (n.startsWith('in ')) return true;
-  if (n.includes('gold')) return true;
-  if (n.includes('silver')) return true;
-  if (n.includes('bronze')) return true;
-
-  return false;
+  return true;
 }
 
-function detectCategory(text, name) {
-  const full = `${text} ${name}`.toLowerCase();
+function detectCategory(name) {
+  const n = name.toLowerCase();
 
-  if (full.includes('icon')) return 'Icons';
+  if (n.includes('icon')) return 'Icons';
 
   if (
-    full.includes('upgrade') ||
-    full.includes('player pick') ||
-    full.includes('crafting')
+    n.includes('upgrade') ||
+    n.includes('player pick') ||
+    n.includes('pick')
   ) {
     return 'Upgrades';
   }
@@ -54,24 +70,45 @@ function detectCategory(text, name) {
 }
 
 function isAllowedByCategory(dme) {
-  if (!ALLOWED_CATEGORIES.includes(dme.category)) return false;
-
-  const name = dme.name.toLowerCase();
+  const n = dme.name.toLowerCase();
 
   if (dme.category === 'Icons') return true;
   if (dme.category === 'Players') return true;
 
   if (dme.category === 'Upgrades') {
-    return name.includes('player pick') || name.includes('icon');
+    return n.includes('player pick') || n.includes('icon');
   }
 
   return false;
 }
 
+async function autoScroll(page) {
+  await page.evaluate(async () => {
+    await new Promise((resolve) => {
+      let total = 0;
+      const distance = 400;
+
+      const timer = setInterval(() => {
+        window.scrollBy(0, distance);
+        total += distance;
+
+        if (total >= document.body.scrollHeight) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 250);
+    });
+  });
+}
+
 async function scrape() {
   const browser = await puppeteer.launch({
-    headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox']
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage'
+    ],
   });
 
   const page = await browser.newPage();
@@ -81,7 +118,9 @@ async function scrape() {
     timeout: 60000
   });
 
-  await new Promise(resolve => setTimeout(resolve, 5000));
+  await new Promise(r => setTimeout(r, 5000));
+
+  await autoScroll(page);
 
   const dmes = await page.evaluate(() => {
     const results = [];
@@ -144,8 +183,6 @@ async function scrape() {
 
       if (challengesIndex === -1 || expiresIndex === -1) continue;
 
-      const priceMatch = text.match(/(\d{1,3}(?:\.\d{3})+|\d{4,})/);
-
       const name = lines.find(l => {
         const lower = l.toLowerCase();
 
@@ -165,21 +202,23 @@ async function scrape() {
         return true;
       });
 
-      const challenges = parseInt(lines[challengesIndex + 1], 10) || null;
-      const expires = lines[expiresIndex + 1] || null;
+      const priceMatch = text.match(/(\d+(\.\d+)?\s?[KM]|\d{1,3}(?:\.\d{3})+)/i);
+      const priceText = priceMatch ? priceMatch[1] : '';
+
+      const challenges = parseInt(lines[challengesIndex + 1], 10) || 0;
+      const expires = lines[expiresIndex + 1] || '';
       const link = block.querySelector('a[href*="/sbc/"]')?.href || null;
       const image = getBestImage(block);
 
-      if (!name || !priceMatch || !link) continue;
+      if (!name || !priceText || !link) continue;
 
       results.push({
         name,
-        priceText: priceMatch[1],
+        priceText,
         challenges,
         expires,
         source_url: link,
-        image_url: image,
-        fullText: text
+        image_url: image
       });
     }
 
@@ -188,14 +227,16 @@ async function scrape() {
 
   await browser.close();
 
-  const clean = dmes
+  console.log('Total bruto:', dmes.length);
+
+  const filtered = dmes
     .map(dme => {
-      const category = detectCategory(dme.fullText, dme.name);
+      const category = detectCategory(dme.name);
 
       return {
         id: makeId(dme.name),
         name: dme.name,
-        price: parsePrice(dme.priceText),
+        current_price: parsePrice(dme.priceText),
         challenges: dme.challenges,
         expires_text: dme.expires,
         source_url: dme.source_url,
@@ -204,33 +245,27 @@ async function scrape() {
       };
     })
     .filter(dme =>
-      !isBadName(dme.name) &&
-      dme.price &&
+      isValid(dme.name) &&
+      dme.current_price > 0 &&
       dme.source_url &&
       isAllowedByCategory(dme)
     );
 
-  return Array.from(new Map(clean.map(d => [d.id, d])).values());
-}
+  const unique = Array.from(new Map(filtered.map(d => [d.id, d])).values());
 
-async function main() {
-  console.log('Buscando DMEs: Icons todos, Players todos, Upgrades filtrados...');
+  console.log('Filtrados:', unique.length);
 
-  const dmes = await scrape();
-
-  console.log(`Encontrados: ${dmes.length}`);
-
-  for (const dme of dmes) {
+  for (const dme of unique) {
     const { data: old } = await supabase
       .from('dme_prices')
       .select('current_price')
       .eq('id', dme.id)
       .maybeSingle();
 
-    const previousPrice = old?.current_price || dme.price;
+    const previousPrice = old?.current_price || dme.current_price;
 
     const changePercent = previousPrice
-      ? Number((((dme.price - previousPrice) / previousPrice) * 100).toFixed(2))
+      ? Number((((dme.current_price - previousPrice) / previousPrice) * 100).toFixed(2))
       : 0;
 
     const volatility =
@@ -242,7 +277,7 @@ async function main() {
       id: dme.id,
       name: dme.name,
       platform: 'console',
-      current_price: dme.price,
+      current_price: dme.current_price,
       previous_price: previousPrice,
       change_percent: changePercent,
       volatility,
@@ -259,10 +294,10 @@ async function main() {
       continue;
     }
 
-    console.log(`✔ ${dme.category} | ${dme.name} - ${dme.price}`);
+    console.log(`✔ ${dme.category} | ${dme.name} - ${dme.current_price}`);
   }
 }
 
-main().catch(error => {
+scrape().catch(error => {
   console.error('Erro geral:', error.message);
 });
